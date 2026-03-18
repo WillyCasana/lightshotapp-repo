@@ -1,0 +1,88 @@
+<Window x:Class="LigthShotApp.src.UI.SettingsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Settings"
+        Width="520"
+        Height="420"
+        ResizeMode="NoResize"
+        WindowStartupLocation="CenterOwner"
+        Background="#F8F8FA">
+    <Grid Margin="20">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="16" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="20" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="10" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="10" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*"    />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- Title -->
+        <TextBlock FontSize="22" FontWeight="SemiBold" Text="LigthShotApp Settings" />
+
+        <!-- Save location -->
+        <TextBlock Grid.Row="2" Margin="0,0,0,4" Text="Default save location" />
+        <TextBox   Grid.Row="3"
+                   x:Name="SaveFolderTextBox"
+                   Height="32"
+                   Padding="6,0"
+                   VerticalContentAlignment="Center" />
+
+        <!-- Screenshot shortcut section -->
+        <TextBlock Grid.Row="5" FontWeight="SemiBold" Text="Screenshot shortcut" />
+
+        <!-- Modifier checkboxes -->
+        <StackPanel Grid.Row="7" Orientation="Horizontal">
+            <CheckBox x:Name="CtrlCheck"  Content="Ctrl"  Margin="0,0,16,0" VerticalAlignment="Center"
+                      Checked="Modifier_Changed" Unchecked="Modifier_Changed" />
+            <CheckBox x:Name="ShiftCheck" Content="Shift" Margin="0,0,16,0" VerticalAlignment="Center"
+                      Checked="Modifier_Changed" Unchecked="Modifier_Changed" />
+            <CheckBox x:Name="AltCheck"   Content="Alt"   Margin="0,0,0,0"  VerticalAlignment="Center"
+                      Checked="Modifier_Changed" Unchecked="Modifier_Changed" />
+        </StackPanel>
+
+        <!-- Key picker + live preview -->
+        <Grid Grid.Row="9">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="14"   />
+                <ColumnDefinition Width="*"    />
+            </Grid.ColumnDefinitions>
+
+            <!-- Read-only box — press a key to capture it -->
+            <TextBox x:Name="HotkeyTextBox"
+                     Width="130" Height="34"
+                     IsReadOnly="True"
+                     TextAlignment="Center"
+                     VerticalContentAlignment="Center"
+                     Padding="6,0"
+                     FontSize="13"
+                     Cursor="Arrow"
+                     ToolTip="Click here, then press the key you want to use"
+                     PreviewKeyDown="HotkeyTextBox_PreviewKeyDown"
+                     GotFocus="HotkeyTextBox_GotFocus"
+                     LostFocus="HotkeyTextBox_LostFocus" />
+
+            <!-- Live preview label -->
+            <TextBlock Grid.Column="2"
+                       x:Name="PreviewLabel"
+                       VerticalAlignment="Center"
+                       Foreground="#555"
+                       FontSize="13" />
+        </Grid>
+
+        <!-- Buttons -->
+        <StackPanel Grid.Row="11"
+                    Orientation="Horizontal"
+                    HorizontalAlignment="Right">
+            <Button Width="96" Height="32" Margin="0,0,8,0" Content="Cancel" Click="Cancel_Click" />
+            <Button Width="96" Height="32"                   Content="Save"   Click="Save_Click"   />
+        </StackPanel>
+    </Grid>
+</Window>
