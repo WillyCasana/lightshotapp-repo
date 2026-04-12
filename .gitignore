@@ -1,0 +1,34 @@
+# Build outputs
+bin/
+obj/
+out/
+TestResults/
+
+# Publish and packaging artifacts
+publish/
+dist/
+*.msi
+*.msix
+*.appx
+*.appxbundle
+*.appinstaller
+
+# User/IDE files
+.vs/
+.vscode/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# Logs and temp
+*.log
+*.tmp
+*.temp
+
+# OS artifacts
+Thumbs.db
+Desktop.ini
+
+# Optional: keep installer script tracked, ignore installer output folders if created
+installer/Output/
