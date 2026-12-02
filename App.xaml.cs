@@ -58,7 +58,7 @@ public partial class App : System.Windows.Application
         _trayIcon.DoubleClick += (_, _) => Dispatcher.Invoke(StartRegionCaptureFlow);
 
         _trayIcon.ContextMenuStrip!.Items.Add("Take Screenshot", null,
-            (_, _) => Dispatcher.Invoke(StartRegionCaptureFlow));
+            (_, _) => Dispatcher.Invoke(() => StartRegionCaptureFlowAsync(fromTrayMenu: true)));
 
         _trayIcon.ContextMenuStrip.Items.Add("Open Settings", null, (_, _) => Dispatcher.Invoke(() =>
         {
@@ -82,14 +82,36 @@ public partial class App : System.Windows.Application
         _trayIcon.ContextMenuStrip.Items.Add("Exit", null, (_, _) => Dispatcher.Invoke(Shutdown));
     }
 
-    private void StartRegionCaptureFlow()
+    private bool _captureInProgress;
+
+    private void StartRegionCaptureFlow() => _ = StartRegionCaptureFlowAsync(fromTrayMenu: false);
+
+    private async Task StartRegionCaptureFlowAsync(bool fromTrayMenu)
     {
-        var overlay = new CaptureOverlayWindow();
-        overlay.CaptureCompleted += async (_, rect) =>
+        if (_captureInProgress) return;
+        _captureInProgress = true;
+
+        // The tray context menu fades out after a click; give it time so it is not in the shot.
+        if (fromTrayMenu)
+            await Task.Delay(200);
+
+        // Freeze the screen BEFORE showing the overlay so the result matches what the user saw.
+        System.Windows.Media.Imaging.BitmapSource frozen;
+        try
         {
-            // Wait one frame so the overlay is fully gone before CopyFromScreen runs
-            await Task.Delay(80);
-            var bitmapSource = ScreenCapture.CaptureRegion(rect);
+            frozen = ScreenCapture.CaptureVirtualScreen();
+        }
+        catch
+        {
+            // e.g. secure desktop / UAC prompt active: nothing to capture, allow the next attempt.
+            _captureInProgress = false;
+            return;
+        }
+
+        var overlay = new CaptureOverlayWindow(frozen);
+        overlay.Closed += (_, _) => _captureInProgress = false;
+        overlay.CaptureCompleted += (_, bitmapSource) =>
+        {
             var annotationWindow = new AnnotationWindow(bitmapSource);
             annotationWindow.Owner = _mainWindow;
             annotationWindow.Show();
