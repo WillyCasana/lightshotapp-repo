@@ -9,35 +9,52 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
-using LigthShotApp.src.Annotations;
-using LigthShotApp.src.Core;
+using SnapMark.src.Annotations;
+using SnapMark.src.Core;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
-using AnnotationPen = LigthShotApp.src.Annotations.Pen;
+using AnnotationPen = SnapMark.src.Annotations.Pen;
 using WpfBrushes = System.Windows.Media.Brushes;
 using WpfColor = System.Windows.Media.Color;
 using WpfCursors = System.Windows.Input.Cursors;
 using WpfFontFamily = System.Windows.Media.FontFamily;
 using WpfTextBox = System.Windows.Controls.TextBox;
 
-namespace LigthShotApp.src.UI;
+namespace SnapMark.src.UI;
 
 public partial class AnnotationWindow : Window
 {
     private readonly AppSettings _settings;
-    private readonly Stack<StrokeCollection> _undoStack = new();
-    private readonly Stack<StrokeCollection> _redoStack = new();
+    private readonly UndoManager _history = new();
+
+    // Items removed during one eraser drag, recorded as a single undo step on mouse up.
+    private readonly List<IUndoableAction> _eraseGesture = new();
 
     private string _currentTool = "Pen";
     private bool _textToolActive;
     private WpfTextBox? _activeTextBox;
     private TextBlock? _editingLabel;
-    private WpfColor _textColor = Colors.Red;
-    private double _textFontSize = 18;
+
+    // Original screenshot, used as the source for pixelation.
+    private readonly BitmapSource _screenshot;
+
+    // Step (numbered marker) tool state
+    private bool _stepToolActive;
+    private FrameworkElement? _draggingStep;
+    private System.Windows.Point _stepDragOffset;
+    private System.Windows.Point _stepDragOrigin;
+
+    // Pixelate tool state
+    private bool _pixelateToolActive;
+    private System.Windows.Point _pixelateStart;
+    private System.Windows.Shapes.Rectangle? _pixelatePreview;
+
+    private AnnotationStyle CurrentStyle => Toolbar.CurrentStyle;
 
     // Drag state for text labels
     private TextBlock? _draggingLabel;
     private System.Windows.Point _dragOffset;
+    private System.Windows.Point _labelDragOrigin;
 
     // Arrow tool state
     private bool _arrowToolActive;
@@ -65,6 +82,7 @@ public partial class AnnotationWindow : Window
     private System.Windows.Shapes.Rectangle? _previewRectangle;
     private System.Windows.Shapes.Rectangle? _draggingRectangle;
     private System.Windows.Point _rectangleDragOffset;
+    private System.Windows.Point _rectangleDragOrigin;
 
     // Eraser state
     private bool _eraserActive;
@@ -79,6 +97,7 @@ public partial class AnnotationWindow : Window
     public AnnotationWindow(BitmapSource screenshot)
     {
         _settings = SettingsManager.Load();
+        _screenshot = screenshot;
         InitializeComponent();
         CaptureImage.Source = screenshot;
         Ink.Width = screenshot.PixelWidth;
@@ -86,21 +105,62 @@ public partial class AnnotationWindow : Window
         CaptureSurface.Width = screenshot.PixelWidth;
         CaptureSurface.Height = screenshot.PixelHeight;
 
-        var pen = new AnnotationPen { Color = Colors.Red, Thickness = 2 };
-        Ink.DefaultDrawingAttributes = pen.CreateDrawingAttributes();
-        Ink.StrokeCollected += (_, _) => PushUndoState();
+        ApplyInkDrawingAttributes();
+        Ink.StrokeCollected += (_, e) => RecordStrokeAdded(e.Stroke);
         Toolbar.ToolSelected += ToolbarOnToolSelected;
-        PushUndoState();
+        Toolbar.StyleChanged += (_, _) => ApplyInkDrawingAttributes();
+        _history.StateChanged += (_, _) => Toolbar.SetUndoRedoEnabled(_history.CanUndo, _history.CanRedo);
+        Toolbar.SetUndoRedoEnabled(false, false);
+
+        if (_settings.AutoCopyAfterCapture)
+        {
+            Loaded += (_, _) =>
+            {
+                if (TrySetClipboardImage(screenshot))
+                    ShowToast("Copied to clipboard");
+            };
+        }
+    }
+
+    /// <summary>Applies the toolbar color/size to freehand ink (pen or highlighter).</summary>
+    private void ApplyInkDrawingAttributes()
+    {
+        Annotation brush = _currentTool == "Highlighter"
+            ? new Highlighter { Color = CurrentStyle.Color, Thickness = CurrentStyle.StrokeThickness }
+            : new AnnotationPen { Color = CurrentStyle.Color, Thickness = CurrentStyle.StrokeThickness };
+        Ink.DefaultDrawingAttributes = brush.CreateDrawingAttributes();
     }
 
     private void ToolbarOnToolSelected(object? sender, string action)
     {
+        // One-shot actions must not deactivate the current tool.
+        switch (action)
+        {
+            case "Undo":
+                Undo();
+                return;
+            case "Redo":
+                Redo();
+                return;
+            case "Save":
+                QuickSave();
+                return;
+            case "SaveAs":
+                SaveAs();
+                return;
+            case "Copy":
+                CopyCapture();
+                return;
+        }
+
         DeactivateTextTool();
         DeactivateEraser();
         DeactivateArrowTool();
         DeactivateLineTool();
         DeactivateRectangleTool();
         DeactivateHandTool();
+        DeactivateStepTool();
+        DeactivatePixelateTool();
 
         switch (action)
         {
@@ -112,7 +172,15 @@ public partial class AnnotationWindow : Window
                 _currentTool = "Pen";
                 Ink.EditingMode = InkCanvasEditingMode.Ink;
                 Ink.Cursor = WpfCursors.Pen;
-                Ink.DefaultDrawingAttributes = new AnnotationPen { Color = Colors.Red, Thickness = 2 }.CreateDrawingAttributes();
+                ApplyInkDrawingAttributes();
+                break;
+            case "Step":
+                _currentTool = "Step";
+                ActivateStepTool();
+                break;
+            case "Pixelate":
+                _currentTool = "Pixelate";
+                ActivatePixelateTool();
                 break;
             case "Arrow":
                 _currentTool = "Arrow";
@@ -130,7 +198,7 @@ public partial class AnnotationWindow : Window
                 _currentTool = "Highlighter";
                 Ink.EditingMode = InkCanvasEditingMode.Ink;
                 Ink.Cursor = WpfCursors.Pen;
-                Ink.DefaultDrawingAttributes = new Highlighter { Color = Colors.Yellow, Thickness = 4 }.CreateDrawingAttributes();
+                ApplyInkDrawingAttributes();
                 break;
             case "Text":
                 _currentTool = "Text";
@@ -139,20 +207,6 @@ public partial class AnnotationWindow : Window
             case "Eraser":
                 _currentTool = "Eraser";
                 ActivateEraser();
-                break;
-            case "Undo":
-                Undo();
-                break;
-            case "Redo":
-                Redo();
-                break;
-            case "Save":
-                CommitActiveTextBox();
-                SaveCaptureToFile();
-                break;
-            case "Copy":
-                CommitActiveTextBox();
-                System.Windows.Clipboard.SetImage(RenderCapture());
                 break;
         }
     }
@@ -186,13 +240,13 @@ public partial class AnnotationWindow : Window
 
         _activeTextBox = new WpfTextBox
         {
-            FontSize = _textFontSize,
+            FontSize = CurrentStyle.FontSize,
             FontFamily = new WpfFontFamily("Segoe UI"),
-            Foreground = new SolidColorBrush(_textColor),
+            Foreground = new SolidColorBrush(CurrentStyle.Color),
             Background = new SolidColorBrush(WpfColor.FromArgb(40, 255, 255, 255)),
             BorderBrush = new SolidColorBrush(WpfColor.FromArgb(180, 80, 160, 255)),
             BorderThickness = new Thickness(1),
-            CaretBrush = new SolidColorBrush(_textColor),
+            CaretBrush = new SolidColorBrush(CurrentStyle.Color),
             MinWidth = 60,
             Padding = new Thickness(2),
             AcceptsReturn = false,
@@ -238,6 +292,8 @@ public partial class AnnotationWindow : Window
         if (_activeTextBox is null) return;
 
         var text = _activeTextBox.Text;
+        var fontSize = _activeTextBox.FontSize;
+        var foreground = _activeTextBox.Foreground;
         var left = InkCanvas.GetLeft(_activeTextBox);
         var top = InkCanvas.GetTop(_activeTextBox);
         Ink.Children.Remove(_activeTextBox);
@@ -248,16 +304,29 @@ public partial class AnnotationWindow : Window
             var editingLabel = _editingLabel;
             _editingLabel = null;
 
+            editingLabel.Visibility = Visibility.Visible;
+
             if (string.IsNullOrWhiteSpace(text))
             {
-                Ink.Children.Remove(editingLabel);
+                // Clearing a label's text deletes it.
+                _history.Record(RemoveElement(editingLabel));
                 return;
             }
 
-            editingLabel.Text = text;
-            InkCanvas.SetLeft(editingLabel, left);
-            InkCanvas.SetTop(editingLabel, top);
-            editingLabel.Visibility = Visibility.Visible;
+            var oldText = editingLabel.Text;
+            var oldLeft = InkCanvas.GetLeft(editingLabel);
+            var oldTop = InkCanvas.GetTop(editingLabel);
+            if (oldText == text && oldLeft == left && oldTop == top) return;
+
+            void Apply(string t, double l, double tp)
+            {
+                editingLabel.Text = t;
+                InkCanvas.SetLeft(editingLabel, l);
+                InkCanvas.SetTop(editingLabel, tp);
+            }
+
+            Apply(text, left, top);
+            _history.Record(() => Apply(oldText, oldLeft, oldTop), () => Apply(text, left, top));
             return;
         }
 
@@ -266,9 +335,9 @@ public partial class AnnotationWindow : Window
         var label = new TextBlock
         {
             Text = text,
-            FontSize = _textFontSize,
+            FontSize = fontSize,
             FontFamily = new WpfFontFamily("Segoe UI"),
-            Foreground = new SolidColorBrush(_textColor),
+            Foreground = foreground,
             Background = WpfBrushes.Transparent,
         };
 
@@ -276,6 +345,7 @@ public partial class AnnotationWindow : Window
         InkCanvas.SetTop(label, top);
         AttachLabelHandlers(label);
         Ink.Children.Add(label);
+        RecordElementAdded(label);
     }
 
     // ── Text label interaction (erase + drag) ─────────────────────────────────
@@ -340,6 +410,7 @@ public partial class AnnotationWindow : Window
             CommitActiveTextBox();
 
             _draggingLabel = label;
+            _labelDragOrigin = new System.Windows.Point(InkCanvas.GetLeft(label), InkCanvas.GetTop(label));
             var pos = e.GetPosition(Ink);
             _dragOffset = new System.Windows.Point(
                 pos.X - InkCanvas.GetLeft(label),
@@ -363,6 +434,7 @@ public partial class AnnotationWindow : Window
     {
         if (_draggingLabel is null) return;
         _draggingLabel.ReleaseMouseCapture();
+        RecordCanvasMove(_draggingLabel, _labelDragOrigin);
         _draggingLabel = null;
         e.Handled = true;
     }
@@ -415,17 +487,18 @@ public partial class AnnotationWindow : Window
         UpdateArrowGeometry(_previewArrow, _arrowStart, e.GetPosition(Ink));
         AttachArrowHandlers(_previewArrow);
         Mouse.Capture(null);
+        RecordElementAdded(_previewArrow);
         _previewArrow = null;
     }
 
-    private static System.Windows.Shapes.Path BuildArrowPath(
+    private System.Windows.Shapes.Path BuildArrowPath(
         System.Windows.Point start, System.Windows.Point end)
     {
         var path = new System.Windows.Shapes.Path
         {
-            Stroke = new SolidColorBrush(Colors.Red),
-            StrokeThickness = 2.5,
-            Fill = new SolidColorBrush(Colors.Red),
+            Stroke = new SolidColorBrush(CurrentStyle.Color),
+            StrokeThickness = CurrentStyle.StrokeThickness,
+            Fill = new SolidColorBrush(CurrentStyle.Color),
             StrokeLineJoin = PenLineJoin.Round,
             StrokeStartLineCap = PenLineCap.Round,
             StrokeEndLineCap = PenLineCap.Round,
@@ -439,8 +512,9 @@ public partial class AnnotationWindow : Window
         System.Windows.Point start,
         System.Windows.Point end)
     {
-        const double headLength = 16;
-        const double headWidth = 7;
+        // Scale the head with the line width so thick arrows keep a visible head.
+        var headLength = 10 + path.StrokeThickness * 2.4;
+        var headWidth = 4 + path.StrokeThickness * 1.2;
 
         var geo = new StreamGeometry();
         using (var ctx = geo.Open())
@@ -518,6 +592,16 @@ public partial class AnnotationWindow : Window
     {
         if (_draggingArrow is null || sender != _draggingArrow) return;
         _draggingArrow.ReleaseMouseCapture();
+
+        var arrow = _draggingArrow;
+        var before = new ArrowPoints(_arrowOriginalStart, _arrowOriginalEnd);
+        if (arrow.Tag is ArrowPoints after && after != before)
+        {
+            _history.Record(
+                () => UpdateArrowGeometry(arrow, before.Start, before.End),
+                () => UpdateArrowGeometry(arrow, after.Start, after.End));
+        }
+
         _draggingArrow = null;
         e.Handled = true;
     }
@@ -556,8 +640,8 @@ public partial class AnnotationWindow : Window
         _lineStart = e.GetPosition(Ink);
         _previewLine = new System.Windows.Shapes.Line
         {
-            Stroke = new SolidColorBrush(Colors.Red),
-            StrokeThickness = 2.5,
+            Stroke = new SolidColorBrush(CurrentStyle.Color),
+            StrokeThickness = CurrentStyle.StrokeThickness,
             X1 = _lineStart.X,
             Y1 = _lineStart.Y,
             X2 = _lineStart.X,
@@ -584,6 +668,7 @@ public partial class AnnotationWindow : Window
         _previewLine.Y2 = end.Y;
         AttachLineHandlers(_previewLine);
         Mouse.Capture(null);
+        RecordElementAdded(_previewLine);
         _previewLine = null;
     }
 
@@ -629,6 +714,20 @@ public partial class AnnotationWindow : Window
     {
         if (_draggingLine is null || sender != _draggingLine) return;
         _draggingLine.ReleaseMouseCapture();
+
+        var line = _draggingLine;
+        var (ox1, oy1, ox2, oy2) = (_lineDragX1, _lineDragY1, _lineDragX2, _lineDragY2);
+        var (nx1, ny1, nx2, ny2) = (line.X1, line.Y1, line.X2, line.Y2);
+        if (ox1 != nx1 || oy1 != ny1)
+        {
+            void Apply(double x1, double y1, double x2, double y2)
+            {
+                line.X1 = x1; line.Y1 = y1; line.X2 = x2; line.Y2 = y2;
+            }
+
+            _history.Record(() => Apply(ox1, oy1, ox2, oy2), () => Apply(nx1, ny1, nx2, ny2));
+        }
+
         _draggingLine = null;
         e.Handled = true;
     }
@@ -665,8 +764,8 @@ public partial class AnnotationWindow : Window
         _rectangleStart = e.GetPosition(Ink);
         _previewRectangle = new System.Windows.Shapes.Rectangle
         {
-            Stroke = new SolidColorBrush(Colors.Red),
-            StrokeThickness = 2.5,
+            Stroke = new SolidColorBrush(CurrentStyle.Color),
+            StrokeThickness = CurrentStyle.StrokeThickness,
             Fill = WpfBrushes.Transparent
         };
         InkCanvas.SetLeft(_previewRectangle, _rectangleStart.X);
@@ -688,6 +787,7 @@ public partial class AnnotationWindow : Window
         UpdateRectangleGeometry(_previewRectangle, _rectangleStart, e.GetPosition(Ink));
         AttachRectangleHandlers(_previewRectangle);
         Mouse.Capture(null);
+        RecordElementAdded(_previewRectangle);
         _previewRectangle = null;
     }
     
@@ -720,6 +820,7 @@ public partial class AnnotationWindow : Window
         if (sender is not System.Windows.Shapes.Rectangle rectangle) return;
 
         _draggingRectangle = rectangle;
+        _rectangleDragOrigin = new System.Windows.Point(InkCanvas.GetLeft(rectangle), InkCanvas.GetTop(rectangle));
         var pos = e.GetPosition(Ink);
         _rectangleDragOffset = new System.Windows.Point(
             pos.X - InkCanvas.GetLeft(rectangle),
@@ -743,8 +844,248 @@ public partial class AnnotationWindow : Window
     {
         if (_draggingRectangle is null || sender != _draggingRectangle) return;
         _draggingRectangle.ReleaseMouseCapture();
+        RecordCanvasMove(_draggingRectangle, _rectangleDragOrigin);
         _draggingRectangle = null;
         e.Handled = true;
+    }
+
+    // ── Step tool (numbered markers) ──────────────────────────────────────────
+
+    private sealed record StepTag(int Number);
+
+    private void ActivateStepTool()
+    {
+        if (_stepToolActive) return;
+        _stepToolActive = true;
+        Ink.EditingMode = InkCanvasEditingMode.None;
+        Ink.Cursor = WpfCursors.Cross;
+        Ink.MouseLeftButtonDown += Step_Place;
+    }
+
+    private void DeactivateStepTool()
+    {
+        if (!_stepToolActive) return;
+        _stepToolActive = false;
+        Ink.MouseLeftButtonDown -= Step_Place;
+        Ink.Cursor = WpfCursors.Arrow;
+    }
+
+    private void Step_Place(object sender, MouseButtonEventArgs e)
+    {
+        // Next number = highest existing + 1, so erasing or undoing a marker never duplicates numbers.
+        var next = Ink.Children.OfType<FrameworkElement>()
+            .Select(el => el.Tag).OfType<StepTag>()
+            .Select(t => t.Number).DefaultIfEmpty(0).Max() + 1;
+
+        var marker = BuildStepMarker(next, e.GetPosition(Ink));
+        Ink.Children.Add(marker);
+        RecordElementAdded(marker);
+        e.Handled = true;
+    }
+
+    private Border BuildStepMarker(int number, System.Windows.Point center)
+    {
+        var diameter = CurrentStyle.StepDiameter;
+        var color = CurrentStyle.Color;
+
+        // Dark text on light colors (yellow, white), white text otherwise.
+        var luminance = (0.299 * color.R + 0.587 * color.G + 0.114 * color.B) / 255;
+        var textBrush = luminance > 0.6 ? WpfBrushes.Black : WpfBrushes.White;
+
+        var marker = new Border
+        {
+            Width = diameter,
+            Height = diameter,
+            CornerRadius = new CornerRadius(diameter / 2),
+            Background = new SolidColorBrush(color),
+            BorderBrush = WpfBrushes.White,
+            BorderThickness = new Thickness(2),
+            Cursor = WpfCursors.SizeAll,
+            Tag = new StepTag(number),
+            Child = new TextBlock
+            {
+                Text = number.ToString(),
+                Foreground = textBrush,
+                FontFamily = new WpfFontFamily("Segoe UI"),
+                FontWeight = FontWeights.Bold,
+                FontSize = diameter * 0.5,
+                HorizontalAlignment = System.Windows.HorizontalAlignment.Center,
+                VerticalAlignment = System.Windows.VerticalAlignment.Center,
+            },
+        };
+
+        InkCanvas.SetLeft(marker, center.X - diameter / 2);
+        InkCanvas.SetTop(marker, center.Y - diameter / 2);
+        marker.MouseLeftButtonDown += StepMarker_MouseDown;
+        marker.MouseMove += StepMarker_MouseMove;
+        marker.MouseLeftButtonUp += StepMarker_MouseUp;
+        return marker;
+    }
+
+    private void StepMarker_MouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (_currentTool != "Step" || sender is not FrameworkElement marker) return;
+
+        _draggingStep = marker;
+        _stepDragOrigin = new System.Windows.Point(InkCanvas.GetLeft(marker), InkCanvas.GetTop(marker));
+        var pos = e.GetPosition(Ink);
+        _stepDragOffset = new System.Windows.Point(pos.X - _stepDragOrigin.X, pos.Y - _stepDragOrigin.Y);
+        marker.CaptureMouse();
+        e.Handled = true; // don't place a new marker
+    }
+
+    private void StepMarker_MouseMove(object sender, System.Windows.Input.MouseEventArgs e)
+    {
+        if (_draggingStep is null || sender != _draggingStep) return;
+        if (e.LeftButton != MouseButtonState.Pressed) return;
+
+        var pos = e.GetPosition(Ink);
+        InkCanvas.SetLeft(_draggingStep, pos.X - _stepDragOffset.X);
+        InkCanvas.SetTop(_draggingStep, pos.Y - _stepDragOffset.Y);
+        e.Handled = true;
+    }
+
+    private void StepMarker_MouseUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_draggingStep is null || sender != _draggingStep) return;
+        _draggingStep.ReleaseMouseCapture();
+        RecordCanvasMove(_draggingStep, _stepDragOrigin);
+        _draggingStep = null;
+        e.Handled = true;
+    }
+
+    // ── Pixelate tool (redaction) ─────────────────────────────────────────────
+
+    private sealed record PixelateTag;
+
+    private void ActivatePixelateTool()
+    {
+        if (_pixelateToolActive) return;
+        _pixelateToolActive = true;
+        Ink.EditingMode = InkCanvasEditingMode.None;
+        Ink.Cursor = WpfCursors.Cross;
+        Ink.MouseLeftButtonDown += Pixelate_MouseDown;
+        Ink.MouseMove += Pixelate_MouseMove;
+        Ink.MouseLeftButtonUp += Pixelate_MouseUp;
+    }
+
+    private void DeactivatePixelateTool()
+    {
+        if (!_pixelateToolActive) return;
+        _pixelateToolActive = false;
+        Ink.MouseLeftButtonDown -= Pixelate_MouseDown;
+        Ink.MouseMove -= Pixelate_MouseMove;
+        Ink.MouseLeftButtonUp -= Pixelate_MouseUp;
+        Ink.Cursor = WpfCursors.Arrow;
+        if (_pixelatePreview is not null)
+        {
+            Ink.Children.Remove(_pixelatePreview);
+            _pixelatePreview = null;
+        }
+    }
+
+    private void Pixelate_MouseDown(object sender, MouseButtonEventArgs e)
+    {
+        _pixelateStart = e.GetPosition(Ink);
+        _pixelatePreview = new System.Windows.Shapes.Rectangle
+        {
+            Stroke = WpfBrushes.DimGray,
+            StrokeThickness = 1,
+            StrokeDashArray = [4, 3],
+            Fill = new SolidColorBrush(WpfColor.FromArgb(40, 128, 128, 128)),
+        };
+        UpdateRectangleGeometry(_pixelatePreview, _pixelateStart, _pixelateStart);
+        Ink.Children.Add(_pixelatePreview);
+        Mouse.Capture(Ink);
+        e.Handled = true;
+    }
+
+    private void Pixelate_MouseMove(object sender, System.Windows.Input.MouseEventArgs e)
+    {
+        if (_pixelatePreview is null || e.LeftButton != MouseButtonState.Pressed) return;
+        UpdateRectangleGeometry(_pixelatePreview, _pixelateStart, e.GetPosition(Ink));
+    }
+
+    private void Pixelate_MouseUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_pixelatePreview is null) return;
+        Ink.Children.Remove(_pixelatePreview);
+        _pixelatePreview = null;
+        Mouse.Capture(null);
+
+        // Canvas units equal screenshot pixels (the screenshot is 96 DPI and drawn unscaled).
+        var end = e.GetPosition(Ink);
+        var left = (int)Math.Floor(Math.Clamp(Math.Min(_pixelateStart.X, end.X), 0, _screenshot.PixelWidth));
+        var top = (int)Math.Floor(Math.Clamp(Math.Min(_pixelateStart.Y, end.Y), 0, _screenshot.PixelHeight));
+        var right = (int)Math.Ceiling(Math.Clamp(Math.Max(_pixelateStart.X, end.X), 0, _screenshot.PixelWidth));
+        var bottom = (int)Math.Ceiling(Math.Clamp(Math.Max(_pixelateStart.Y, end.Y), 0, _screenshot.PixelHeight));
+        if (right - left < 3 || bottom - top < 3) return;
+
+        var region = new Int32Rect(left, top, right - left, bottom - top);
+        var image = new System.Windows.Controls.Image
+        {
+            Source = PixelateRegion(_screenshot, region, CurrentStyle.PixelBlockSize),
+            Width = region.Width,
+            Height = region.Height,
+            Stretch = Stretch.Fill,
+            Tag = new PixelateTag(),
+        };
+        InkCanvas.SetLeft(image, left);
+        InkCanvas.SetTop(image, top);
+
+        // Insert at the bottom so existing arrows/text stay visible above the redaction.
+        Ink.Children.Insert(0, image);
+        _history.Record(() => Ink.Children.Remove(image), () => Ink.Children.Insert(0, image));
+    }
+
+    /// <summary>
+    /// Returns an opaque copy of <paramref name="region"/> where each block of pixels is replaced by
+    /// its average color. The original pixels are not recoverable from the result.
+    /// </summary>
+    private static BitmapSource PixelateRegion(BitmapSource source, Int32Rect region, int block)
+    {
+        var converted = new FormatConvertedBitmap(new CroppedBitmap(source, region), PixelFormats.Bgra32, null, 0);
+        int w = region.Width, h = region.Height, stride = w * 4;
+        var pixels = new byte[stride * h];
+        converted.CopyPixels(pixels, stride, 0);
+
+        var output = new byte[pixels.Length];
+        for (var by = 0; by < h; by += block)
+        {
+            for (var bx = 0; bx < w; bx += block)
+            {
+                int bw = Math.Min(block, w - bx), bh = Math.Min(block, h - by);
+                long b = 0, g = 0, r = 0;
+                for (var y = by; y < by + bh; y++)
+                {
+                    for (var x = bx; x < bx + bw; x++)
+                    {
+                        var i = y * stride + x * 4;
+                        b += pixels[i];
+                        g += pixels[i + 1];
+                        r += pixels[i + 2];
+                    }
+                }
+
+                var count = bw * bh;
+                byte ab = (byte)(b / count), ag = (byte)(g / count), ar = (byte)(r / count);
+                for (var y = by; y < by + bh; y++)
+                {
+                    for (var x = bx; x < bx + bw; x++)
+                    {
+                        var i = y * stride + x * 4;
+                        output[i] = ab;
+                        output[i + 1] = ag;
+                        output[i + 2] = ar;
+                        output[i + 3] = 255; // fully opaque so nothing underneath shows through
+                    }
+                }
+            }
+        }
+
+        var result = BitmapSource.Create(w, h, 96, 96, PixelFormats.Bgra32, null, output, stride);
+        result.Freeze();
+        return result;
     }
 
     // ── Eraser (InkCanvasEditingMode.None + manual hit-test for strokes & text) ──
@@ -766,6 +1107,7 @@ public partial class AnnotationWindow : Window
         if (!_eraserActive) return;
         _eraserActive = false;
         _eraserDragging = false;
+        FlushEraseGesture();
         Ink.ForceCursor = false;
         Ink.MouseLeftButtonDown -= Eraser_MouseDown;
         Ink.MouseMove -= Eraser_MouseMove;
@@ -789,6 +1131,15 @@ public partial class AnnotationWindow : Window
     {
         _eraserDragging = false;
         Mouse.Capture(null);
+        FlushEraseGesture();
+    }
+
+    /// <summary>Records everything erased during the current drag as one undo step.</summary>
+    private void FlushEraseGesture()
+    {
+        if (_eraseGesture.Count == 0) return;
+        _history.Record(new CompositeAction(_eraseGesture.ToList()));
+        _eraseGesture.Clear();
     }
 
     private void EraseAt(System.Windows.Point pos)
@@ -796,7 +1147,7 @@ public partial class AnnotationWindow : Window
         const double radius = 10;
 
         foreach (var stroke in Ink.Strokes.HitTest(pos, radius).ToList())
-            Ink.Strokes.Remove(stroke);
+            _eraseGesture.Add(RemoveStroke(stroke));
 
         foreach (var label in Ink.Children.OfType<TextBlock>().ToList())
         {
@@ -804,7 +1155,7 @@ public partial class AnnotationWindow : Window
                 InkCanvas.GetLeft(label), InkCanvas.GetTop(label),
                 label.ActualWidth, label.ActualHeight);
             if (bounds.Contains(pos))
-                Ink.Children.Remove(label);
+                _eraseGesture.Add(RemoveElement(label));
         }
 
         // Erase arrow paths — use WPF geometry hit-test for accuracy
@@ -814,7 +1165,7 @@ public partial class AnnotationWindow : Window
             if (arrow.Data is not null &&
                 (arrow.Data.FillContains(pos) || arrow.Data.StrokeContains(hitPen, pos)))
             {
-                Ink.Children.Remove(arrow);
+                _eraseGesture.Add(RemoveElement(arrow));
             }
         }
         
@@ -824,14 +1175,25 @@ public partial class AnnotationWindow : Window
                 InkCanvas.GetLeft(rectangle), InkCanvas.GetTop(rectangle),
                 rectangle.Width, rectangle.Height);
             if (bounds.Contains(pos))
-                Ink.Children.Remove(rectangle);
+                _eraseGesture.Add(RemoveElement(rectangle));
         }
 
         foreach (var line in Ink.Children.OfType<System.Windows.Shapes.Line>().ToList())
         {
             var distance = DistanceToSegment(pos, new System.Windows.Point(line.X1, line.Y1), new System.Windows.Point(line.X2, line.Y2));
             if (distance <= radius)
-                Ink.Children.Remove(line);
+                _eraseGesture.Add(RemoveElement(line));
+        }
+
+        // Step markers and pixelated regions
+        foreach (var element in Ink.Children.OfType<FrameworkElement>()
+                     .Where(el => el.Tag is StepTag or PixelateTag).ToList())
+        {
+            var bounds = new Rect(
+                InkCanvas.GetLeft(element), InkCanvas.GetTop(element),
+                element.ActualWidth, element.ActualHeight);
+            if (bounds.Contains(pos))
+                _eraseGesture.Add(RemoveElement(element));
         }
     }
 
@@ -1042,34 +1404,65 @@ public partial class AnnotationWindow : Window
         Ink.Cursor = WpfCursors.Hand;
     }
 
-    private void PushUndoState()
-    {
-        _undoStack.Push(Ink.Strokes.Clone());
-        _redoStack.Clear();
-    }
+    // ── Undo / redo ──────────────────────────────────────────────────────────
 
     private void Undo()
     {
-        if (_undoStack.Count <= 1)
-        {
-            return;
-        }
-
-        var current = _undoStack.Pop();
-        _redoStack.Push(current);
-        Ink.Strokes = _undoStack.Peek().Clone();
+        if (IsGestureInProgress()) return;
+        CommitActiveTextBox();
+        _history.Undo();
     }
 
     private void Redo()
     {
-        if (_redoStack.Count == 0)
+        if (IsGestureInProgress()) return;
+        CommitActiveTextBox();
+        _history.Redo();
+    }
+
+    // Undoing mid-drag would leave the dragged/preview element in an inconsistent state.
+    private bool IsGestureInProgress() =>
+        _draggingLabel is not null || _draggingArrow is not null || _draggingLine is not null ||
+        _draggingRectangle is not null || _previewArrow is not null || _previewLine is not null ||
+        _previewRectangle is not null || _eraserDragging || _draggingStep is not null ||
+        _pixelatePreview is not null;
+
+    private void RecordStrokeAdded(Stroke stroke) =>
+        _history.Record(() => Ink.Strokes.Remove(stroke), () => Ink.Strokes.Add(stroke));
+
+    /// <summary>Records that <paramref name="element"/> was just added to the canvas.</summary>
+    private void RecordElementAdded(UIElement element) =>
+        _history.Record(() => Ink.Children.Remove(element), () => Ink.Children.Add(element));
+
+    /// <summary>Removes an element and returns the action that restores it at its original z-order.</summary>
+    private IUndoableAction RemoveElement(UIElement element)
+    {
+        var index = Ink.Children.IndexOf(element);
+        Ink.Children.Remove(element);
+        return new DelegateAction(
+            () => Ink.Children.Insert(Math.Clamp(index, 0, Ink.Children.Count), element),
+            () => Ink.Children.Remove(element));
+    }
+
+    private IUndoableAction RemoveStroke(Stroke stroke)
+    {
+        Ink.Strokes.Remove(stroke);
+        return new DelegateAction(() => Ink.Strokes.Add(stroke), () => Ink.Strokes.Remove(stroke));
+    }
+
+    /// <summary>Records a move of a canvas-positioned element (label, rectangle) if it actually moved.</summary>
+    private void RecordCanvasMove(UIElement element, System.Windows.Point from)
+    {
+        var to = new System.Windows.Point(InkCanvas.GetLeft(element), InkCanvas.GetTop(element));
+        if (to == from) return;
+
+        void MoveTo(System.Windows.Point p)
         {
-            return;
+            InkCanvas.SetLeft(element, p.X);
+            InkCanvas.SetTop(element, p.Y);
         }
 
-        var next = _redoStack.Pop();
-        _undoStack.Push(next.Clone());
-        Ink.Strokes = next.Clone();
+        _history.Record(() => MoveTo(from), () => MoveTo(to));
     }
 
     private BitmapSource RenderCapture()
@@ -1088,30 +1481,115 @@ public partial class AnnotationWindow : Window
         return target;
     }
 
-    private void SaveCaptureToFile()
+    // ── Save / copy ──────────────────────────────────────────────────────────
+
+    /// <summary>Saves a PNG to the default folder with a timestamped name, without a dialog.</summary>
+    private void QuickSave()
     {
-        Directory.CreateDirectory(_settings.DefaultSaveDirectory);
+        CommitActiveTextBox();
+        try
+        {
+            var folder = _settings.DefaultSaveDirectory;
+            Directory.CreateDirectory(folder);
+            var path = GetUniquePath(folder, $"{CaptureFileNaming.Prefix}{DateTime.Now:yyyyMMdd_HHmmss}", ".png");
+            WriteImage(path, RenderCapture());
+            ShowToast($"Saved {Path.GetFileName(path)}");
+        }
+        catch (Exception ex)
+        {
+            ShowToast($"Save failed: {ex.Message}", isError: true);
+        }
+    }
+
+    /// <summary>Asks for a file name and format, then saves.</summary>
+    private void SaveAs()
+    {
+        CommitActiveTextBox();
+        var folder = _settings.DefaultSaveDirectory;
         var dialog = new Microsoft.Win32.SaveFileDialog
         {
-            InitialDirectory = _settings.DefaultSaveDirectory,
-            FileName = $"capture_{DateTime.Now:yyyyMMdd_HHmmss}",
+            InitialDirectory = Directory.Exists(folder) ? folder : null,
+            FileName = $"{CaptureFileNaming.Prefix}{DateTime.Now:yyyyMMdd_HHmmss}",
             Filter = "PNG|*.png|JPEG|*.jpg|BMP|*.bmp"
         };
-        if (dialog.ShowDialog(this) != true)
-        {
-            return;
-        }
+        if (dialog.ShowDialog(this) != true) return;
 
-        var image = RenderCapture();
-        BitmapEncoder encoder = Path.GetExtension(dialog.FileName).ToLowerInvariant() switch
+        try
         {
-            ".jpg" => new JpegBitmapEncoder(),
+            WriteImage(dialog.FileName, RenderCapture());
+            ShowToast($"Saved {Path.GetFileName(dialog.FileName)}");
+        }
+        catch (Exception ex)
+        {
+            ShowToast($"Save failed: {ex.Message}", isError: true);
+        }
+    }
+
+    private void CopyCapture()
+    {
+        CommitActiveTextBox();
+        if (TrySetClipboardImage(RenderCapture()))
+            ShowToast("Copied to clipboard");
+    }
+
+    private static void WriteImage(string path, BitmapSource image)
+    {
+        BitmapEncoder encoder = Path.GetExtension(path).ToLowerInvariant() switch
+        {
+            ".jpg" or ".jpeg" => new JpegBitmapEncoder { QualityLevel = 92 },
             ".bmp" => new BmpBitmapEncoder(),
             _ => new PngBitmapEncoder()
         };
         encoder.Frames.Add(BitmapFrame.Create(image));
-        using var stream = File.Create(dialog.FileName);
+        using var stream = File.Create(path);
         encoder.Save(stream);
+    }
+
+    private static string GetUniquePath(string folder, string baseName, string extension)
+    {
+        var path = Path.Combine(folder, baseName + extension);
+        for (var i = 2; File.Exists(path); i++)
+            path = Path.Combine(folder, $"{baseName}_{i}{extension}");
+        return path;
+    }
+
+    /// <summary>
+    /// Sets the clipboard image, retrying briefly because another app may hold the clipboard open.
+    /// </summary>
+    private bool TrySetClipboardImage(BitmapSource image)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                System.Windows.Clipboard.SetImage(image);
+                return true;
+            }
+            catch (COMException) when (attempt < 4)
+            {
+                Thread.Sleep(50);
+            }
+            catch (Exception ex)
+            {
+                ShowToast($"Copy failed: {ex.Message}", isError: true);
+                return false;
+            }
+        }
+    }
+
+    /// <summary>Shows a short, non-blocking message over the image.</summary>
+    private void ShowToast(string message, bool isError = false)
+    {
+        ToastText.Text = message;
+        Toast.Background = new SolidColorBrush(isError
+            ? WpfColor.FromArgb(235, 198, 40, 40)
+            : WpfColor.FromArgb(235, 32, 32, 32));
+
+        var fade = new System.Windows.Media.Animation.DoubleAnimationUsingKeyFrames();
+        fade.KeyFrames.Add(new System.Windows.Media.Animation.LinearDoubleKeyFrame(1, TimeSpan.FromMilliseconds(150)));
+        fade.KeyFrames.Add(new System.Windows.Media.Animation.LinearDoubleKeyFrame(1, TimeSpan.FromMilliseconds(isError ? 3500 : 1800)));
+        fade.KeyFrames.Add(new System.Windows.Media.Animation.LinearDoubleKeyFrame(0, TimeSpan.FromMilliseconds(isError ? 3900 : 2200)));
+        Toast.BeginAnimation(OpacityProperty, fade);
     }
 
     private void AnnotationWindow_KeyDown(object sender, System.Windows.Input.KeyEventArgs e)
@@ -1128,21 +1606,45 @@ public partial class AnnotationWindow : Window
             DeactivateTextTool();
             Close();
         }
+        else if (_activeTextBox is not null && e.Key is Key.Z or Key.Y or Key.C)
+        {
+            // Let the text box keep its own Ctrl+Z / Ctrl+Y / Ctrl+C while typing.
+        }
         else if (e.Key == Key.Z && (Keyboard.Modifiers & ModifierKeys.Control) != 0)
         {
-            Undo();
+            // Ctrl+Shift+Z is the common alternative redo shortcut.
+            if ((Keyboard.Modifiers & ModifierKeys.Shift) != 0) Redo();
+            else Undo();
+            e.Handled = true;
         }
         else if (e.Key == Key.Y && (Keyboard.Modifiers & ModifierKeys.Control) != 0)
         {
             Redo();
+            e.Handled = true;
         }
         else if (e.Key == Key.S && (Keyboard.Modifiers & ModifierKeys.Control) != 0)
         {
-            SaveCaptureToFile();
+            // Ctrl+S saves instantly; Ctrl+Shift+S asks where to save.
+            if ((Keyboard.Modifiers & ModifierKeys.Shift) != 0) SaveAs();
+            else QuickSave();
+            e.Handled = true;
         }
-        else if (e.Key == Key.C && (Keyboard.Modifiers & ModifierKeys.Control) != 0 && (Keyboard.Modifiers & ModifierKeys.Shift) != 0)
+        else if (e.Key == Key.C && (Keyboard.Modifiers & ModifierKeys.Control) != 0)
         {
-            System.Windows.Clipboard.SetImage(RenderCapture());
+            // Ctrl+C (Ctrl+Shift+C kept for compatibility).
+            CopyCapture();
+            e.Handled = true;
+        }
+        else if (_activeTextBox is null && Keyboard.Modifiers == ModifierKeys.None && !IsGestureInProgress())
+        {
+            // Single-letter tool shortcuts (P, H, A, L, R, T, N, B, E, V).
+            var key = e.Key.ToString();
+            var tool = AnnotationToolbar.ToolShortcuts.FirstOrDefault(kv => kv.Value == key).Key;
+            if (tool is not null)
+            {
+                Toolbar.SelectTool(tool);
+                e.Handled = true;
+            }
         }
     }
 

@@ -1,16 +1,18 @@
-<Window x:Class="LigthShotApp.src.UI.AnnotationWindow"
+<Window x:Class="SnapMark.src.UI.AnnotationWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        xmlns:ui="clr-namespace:LigthShotApp.src.UI"
-        Title="Annotation"
+        xmlns:ui="clr-namespace:SnapMark.src.UI"
+        Title="PointSnap"
         Width="1000"
         Height="740"
+        MinWidth="480"
+        MinHeight="320"
         Background="#F6F6F7"
         KeyDown="AnnotationWindow_KeyDown">
-    <Grid Margin="10">
+    <Grid Margin="8">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
-            <RowDefinition Height="10" />
+            <RowDefinition Height="8" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
@@ -31,6 +33,20 @@
                     <InkCanvas x:Name="Ink" Background="Transparent" />
                 </Grid>
             </ScrollViewer>
+        </Border>
+
+        <!-- Save/copy feedback; outside CaptureSurface so it is never part of the saved image -->
+        <Border x:Name="Toast"
+                Grid.Row="2"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Bottom"
+                Margin="0,0,0,20"
+                Padding="14,8"
+                CornerRadius="6"
+                Background="#EB202020"
+                Opacity="0"
+                IsHitTestVisible="False">
+            <TextBlock x:Name="ToastText" Foreground="White" FontSize="13" />
         </Border>
     </Grid>
 </Window>

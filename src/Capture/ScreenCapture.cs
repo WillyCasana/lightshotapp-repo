@@ -4,25 +4,24 @@ using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media.Imaging;
 
-namespace LigthShotApp.src.Capture;
+namespace SnapMark.src.Capture;
 
 public static class ScreenCapture
 {
-    public static BitmapSource CapturePrimaryScreen()
+    /// <summary>
+    /// Captures every monitor in one bitmap, in physical pixels.
+    /// Requires per-monitor DPI awareness (see app.manifest) so the metrics are not virtualized.
+    /// </summary>
+    public static BitmapSource CaptureVirtualScreen()
     {
-        var bounds = System.Windows.Forms.Screen.PrimaryScreen?.Bounds ?? new Rectangle(0, 0, 1920, 1080);
-        return CaptureRectangle(bounds);
+        return CaptureRectangle(GetVirtualScreenBounds());
     }
 
-    public static BitmapSource CaptureRegion(Rect region)
-    {
-        var rectangle = new Rectangle(
-            (int)Math.Round(region.X),
-            (int)Math.Round(region.Y),
-            (int)Math.Round(region.Width),
-            (int)Math.Round(region.Height));
-        return CaptureRectangle(rectangle);
-    }
+    public static Rectangle GetVirtualScreenBounds() => new(
+        GetSystemMetrics(SmXVirtualScreen),
+        GetSystemMetrics(SmYVirtualScreen),
+        GetSystemMetrics(SmCxVirtualScreen),
+        GetSystemMetrics(SmCyVirtualScreen));
 
     private static BitmapSource CaptureRectangle(Rectangle bounds)
     {
@@ -50,6 +49,14 @@ public static class ScreenCapture
             DeleteObject(hBitmap);
         }
     }
+
+    private const int SmXVirtualScreen = 76;
+    private const int SmYVirtualScreen = 77;
+    private const int SmCxVirtualScreen = 78;
+    private const int SmCyVirtualScreen = 79;
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int nIndex);
 
     [System.Runtime.InteropServices.DllImport("gdi32.dll")]
     [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]

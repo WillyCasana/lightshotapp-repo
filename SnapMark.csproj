@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- WFAC010 targets WinForms apps; WPF declares DPI awareness in the manifest. -->
+    <NoWarn>$(NoWarn);WFAC010</NoWarn>
+
+    <!-- Branding. The display name is PointSnap; AssemblyName (exe = SnapMark.exe), RootNamespace,
+         %LOCALAPPDATA%\SnapMark, the Run-key value and the installer AppId keep the SnapMark identity
+         so existing installs, shortcuts and settings keep working. Renaming those needs a migration. -->
+    <AssemblyName>SnapMark</AssemblyName>
+    <RootNamespace>SnapMark</RootNamespace>
+    <Product>PointSnap</Product>
+    <AssemblyTitle>PointSnap</AssemblyTitle>
+    <Description>PointSnap — Capture. Point. Communicate.</Description>
+    <Version>1.1.0</Version>
+    <!-- Icon of the exe in Explorer, the taskbar, Alt+Tab and every window's title bar -->
+    <ApplicationIcon>assets\SnapMark.ico</ApplicationIcon>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Loaded at runtime for the system tray icon -->
+    <EmbeddedResource Include="assets\SnapMark.ico" LogicalName="SnapMark.ico" />
+  </ItemGroup>
+
+</Project>

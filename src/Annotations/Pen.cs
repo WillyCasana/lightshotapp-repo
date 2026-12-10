@@ -1,7 +1,7 @@
 using System.Windows.Ink;
 using System.Windows.Media;
 
-namespace LigthShotApp.src.Annotations;
+namespace SnapMark.src.Annotations;
 
 public sealed class Pen : Annotation
 {

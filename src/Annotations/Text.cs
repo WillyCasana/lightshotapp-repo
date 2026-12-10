@@ -1,4 +1,4 @@
-namespace LigthShotApp.src.Annotations;
+namespace SnapMark.src.Annotations;
 
 public sealed class Text
 {

@@ -1,7 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Windows.Interop;
 
-namespace LigthShotApp.src.Core;
+namespace SnapMark.src.Core;
 
 public sealed class GlobalHotkey : IDisposable
 {
@@ -13,7 +13,7 @@ public sealed class GlobalHotkey : IDisposable
 
     public GlobalHotkey()
     {
-        var parameters = new HwndSourceParameters("LigthShotAppHotkey")
+        var parameters = new HwndSourceParameters("SnapMarkHotkey")
         {
             Width = 0,
             Height = 0,

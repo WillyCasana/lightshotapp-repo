@@ -1,40 +1,43 @@
-using System.Collections.Generic;
 using System.IO;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Media;
-using LigthShotApp.src.Core;
+using SnapMark.src.Core;
 
-namespace LigthShotApp.src.UI;
+namespace SnapMark.src.UI;
 
 public partial class SettingsWindow : Window
 {
-    // Win32 modifier constants used by RegisterHotKey
-    private const uint MOD_ALT     = 0x0001;
-    private const uint MOD_CONTROL = 0x0002;
-    private const uint MOD_SHIFT   = 0x0004;
-
     private readonly AppSettings _settings;
+    private readonly Func<uint, uint, bool> _tryChangeHotkey;
     private uint _capturedVirtualKey;
 
-    public SettingsWindow(AppSettings settings)
+    /// <param name="settings">Shared settings instance; updated and saved only when the user clicks Save.</param>
+    /// <param name="tryChangeHotkey">
+    /// Registers a new hotkey (modifiers, virtual key). Returns false, keeping the previous hotkey,
+    /// if another application already owns the combination.
+    /// </param>
+    public SettingsWindow(AppSettings settings, Func<uint, uint, bool> tryChangeHotkey)
     {
         _settings = settings;
+        _tryChangeHotkey = tryChangeHotkey;
         InitializeComponent();
         LoadHotkey();
         SaveFolderTextBox.Text = settings.DefaultSaveDirectory;
+        AutoCopyCheck.IsChecked = settings.AutoCopyAfterCapture;
+        StartWithWindowsCheck.IsChecked = StartupRegistration.IsEnabled();
     }
 
     // ── Hotkey UI ─────────────────────────────────────────────────────────────
 
     private void LoadHotkey()
     {
-        CtrlCheck.IsChecked  = (_settings.HotkeyModifiers & MOD_CONTROL) != 0;
-        ShiftCheck.IsChecked = (_settings.HotkeyModifiers & MOD_SHIFT)   != 0;
-        AltCheck.IsChecked   = (_settings.HotkeyModifiers & MOD_ALT)     != 0;
+        CtrlCheck.IsChecked  = (_settings.HotkeyModifiers & HotkeyText.ModControl) != 0;
+        ShiftCheck.IsChecked = (_settings.HotkeyModifiers & HotkeyText.ModShift)   != 0;
+        AltCheck.IsChecked   = (_settings.HotkeyModifiers & HotkeyText.ModAlt)     != 0;
 
-        _capturedVirtualKey   = _settings.HotkeyVirtualKey;
-        HotkeyTextBox.Text    = VkToFriendlyName(_capturedVirtualKey);
+        _capturedVirtualKey = _settings.HotkeyVirtualKey;
+        HotkeyTextBox.Text  = HotkeyText.KeyName(_capturedVirtualKey);
         UpdatePreview();
     }
 
@@ -47,7 +50,7 @@ public partial class SettingsWindow : Window
     private void HotkeyTextBox_LostFocus(object sender, RoutedEventArgs e)
     {
         HotkeyTextBox.BorderBrush = System.Windows.SystemColors.ControlDarkBrush;
-        HotkeyTextBox.Text = VkToFriendlyName(_capturedVirtualKey);
+        HotkeyTextBox.Text = HotkeyText.KeyName(_capturedVirtualKey);
         UpdatePreview();
     }
 
@@ -67,7 +70,7 @@ public partial class SettingsWindow : Window
         }
 
         _capturedVirtualKey = (uint)KeyInterop.VirtualKeyFromKey(key);
-        HotkeyTextBox.Text  = key.ToString();
+        HotkeyTextBox.Text  = HotkeyText.KeyName(_capturedVirtualKey);
         UpdatePreview();
         e.Handled = true;
 
@@ -77,32 +80,19 @@ public partial class SettingsWindow : Window
 
     private void Modifier_Changed(object sender, RoutedEventArgs e) => UpdatePreview();
 
-    private void UpdatePreview()
+    private uint SelectedModifiers()
     {
-        var parts = new List<string>();
-        if (CtrlCheck.IsChecked  == true) parts.Add("Ctrl");
-        if (ShiftCheck.IsChecked == true) parts.Add("Shift");
-        if (AltCheck.IsChecked   == true) parts.Add("Alt");
-
-        var keyName = VkToFriendlyName(_capturedVirtualKey);
-        if (!string.IsNullOrEmpty(keyName)) parts.Add(keyName);
-
-        PreviewLabel.Text = parts.Count > 0
-            ? $"→  {string.Join(" + ", parts)}"
-            : string.Empty;
+        uint modifiers = 0;
+        if (CtrlCheck.IsChecked  == true) modifiers |= HotkeyText.ModControl;
+        if (ShiftCheck.IsChecked == true) modifiers |= HotkeyText.ModShift;
+        if (AltCheck.IsChecked   == true) modifiers |= HotkeyText.ModAlt;
+        return modifiers;
     }
 
-    private static string VkToFriendlyName(uint vk)
+    private void UpdatePreview()
     {
-        if (vk == 0) return string.Empty;
-        try
-        {
-            return KeyInterop.KeyFromVirtualKey((int)vk).ToString();
-        }
-        catch
-        {
-            return vk == 0x2C ? "PrintScreen" : $"0x{vk:X2}";
-        }
+        var text = HotkeyText.Format(SelectedModifiers(), _capturedVirtualKey);
+        PreviewLabel.Text = text.Length > 0 ? $"→  {text}" : string.Empty;
     }
 
     // ── Save / Cancel ─────────────────────────────────────────────────────────
@@ -112,32 +102,84 @@ public partial class SettingsWindow : Window
         var folder = SaveFolderTextBox.Text.Trim();
         if (string.IsNullOrWhiteSpace(folder))
         {
-            System.Windows.MessageBox.Show(this, "Save location cannot be empty.",
-                "Settings", MessageBoxButton.OK, MessageBoxImage.Warning);
+            Warn("Save location cannot be empty.");
             return;
         }
 
         if (_capturedVirtualKey == 0)
         {
-            System.Windows.MessageBox.Show(this, "Please set a key for the screenshot shortcut.",
-                "Settings", MessageBoxButton.OK, MessageBoxImage.Warning);
+            Warn("Please set a key for the screenshot shortcut.");
             return;
         }
 
-        Directory.CreateDirectory(folder);
+        try
+        {
+            Directory.CreateDirectory(folder);
+        }
+        catch (Exception ex)
+        {
+            Warn($"The save location can't be used:\n{ex.Message}");
+            return;
+        }
+
+        var modifiers = SelectedModifiers();
+        var shortcut = HotkeyText.Format(modifiers, _capturedVirtualKey);
+        var oldModifiers = _settings.HotkeyModifiers;
+        var oldVirtualKey = _settings.HotkeyVirtualKey;
+
+        // Register before saving: if another app owns the shortcut, keep the dialog open.
+        // Always attempted, so a shortcut that failed at startup is retried here.
+        if (!_tryChangeHotkey(modifiers, _capturedVirtualKey))
+        {
+            Warn($"{shortcut} is already used by another application.\nPlease choose a different shortcut.");
+            return;
+        }
+
+        if (HotkeyText.ConflictsWithSnippingTool(modifiers, _capturedVirtualKey))
+        {
+            System.Windows.MessageBox.Show(this,
+                "Windows is set to open Snipping Tool when you press Print Screen, so this shortcut may not reach " +
+                "PointSnap.\n\nTurn it off in Windows Settings > Accessibility > Keyboard " +
+                "(\"Use the Print screen key to open screen capture\"), or choose another shortcut.",
+                "Settings", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+
+        var previous = (_settings.DefaultSaveDirectory, _settings.AutoCopyAfterCapture);
         _settings.DefaultSaveDirectory = folder;
-
-        uint modifiers = 0;
-        if (CtrlCheck.IsChecked  == true) modifiers |= MOD_CONTROL;
-        if (ShiftCheck.IsChecked == true) modifiers |= MOD_SHIFT;
-        if (AltCheck.IsChecked   == true) modifiers |= MOD_ALT;
-
-        _settings.HotkeyModifiers  = modifiers;
+        _settings.HotkeyModifiers = modifiers;
         _settings.HotkeyVirtualKey = _capturedVirtualKey;
+        _settings.AutoCopyAfterCapture = AutoCopyCheck.IsChecked == true;
 
-        SettingsManager.Save(_settings);
+        try
+        {
+            SettingsManager.Save(_settings);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("Could not save settings.", ex);
+
+            // Roll back so memory, file and the registered hotkey stay consistent.
+            (_settings.DefaultSaveDirectory, _settings.AutoCopyAfterCapture) = previous;
+            _settings.HotkeyModifiers = oldModifiers;
+            _settings.HotkeyVirtualKey = oldVirtualKey;
+            _tryChangeHotkey(oldModifiers, oldVirtualKey);
+
+            Warn($"Settings could not be saved:\n{ex.Message}");
+            return;
+        }
+
+        var startWithWindows = StartWithWindowsCheck.IsChecked == true;
+        if (startWithWindows != StartupRegistration.IsEnabled() &&
+            !StartupRegistration.SetEnabled(startWithWindows))
+        {
+            Warn("Other settings were saved, but \"Start with Windows\" could not be changed.");
+        }
+
         DialogResult = true;
     }
 
     private void Cancel_Click(object sender, RoutedEventArgs e) => DialogResult = false;
+
+    private void Warn(string message) =>
+        System.Windows.MessageBox.Show(this, message, "Settings", MessageBoxButton.OK, MessageBoxImage.Warning);
 }

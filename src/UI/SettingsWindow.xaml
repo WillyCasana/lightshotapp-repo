@@ -1,9 +1,9 @@
-<Window x:Class="LigthShotApp.src.UI.SettingsWindow"
+<Window x:Class="SnapMark.src.UI.SettingsWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Settings"
+        Title="PointSnap Settings"
         Width="520"
-        Height="420"
+        Height="450"
         ResizeMode="NoResize"
         WindowStartupLocation="CenterOwner"
         Background="#F8F8FA">
@@ -24,7 +24,7 @@
         </Grid.RowDefinitions>
 
         <!-- Title -->
-        <TextBlock FontSize="22" FontWeight="SemiBold" Text="LigthShotApp Settings" />
+        <TextBlock FontSize="22" FontWeight="SemiBold" Text="PointSnap Settings" />
 
         <!-- Save location -->
         <TextBlock Grid.Row="2" Margin="0,0,0,4" Text="Default save location" />
@@ -76,6 +76,15 @@
                        Foreground="#555"
                        FontSize="13" />
         </Grid>
+
+        <!-- Capture behavior -->
+        <StackPanel Grid.Row="10" Margin="0,20,0,0" VerticalAlignment="Top">
+            <CheckBox x:Name="AutoCopyCheck"
+                      Content="Copy each new capture to the clipboard automatically" />
+            <CheckBox x:Name="StartWithWindowsCheck"
+                      Margin="0,10,0,0"
+                      Content="Start PointSnap when I sign in to Windows" />
+        </StackPanel>
 
         <!-- Buttons -->
         <StackPanel Grid.Row="11"
